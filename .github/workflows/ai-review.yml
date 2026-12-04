@@ -1,0 +1,45 @@
+name: AI Pull Request Review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: read
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.AI_REVIEW_APP_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+      - name: Review changes
+        uses: actions/github-script@v7
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_REVIEW_MODEL: ${{ vars.OPENAI_REVIEW_MODEL || 'gpt-6-luna' }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const pr = context.payload.pull_request;
+            const { data: files } = await github.rest.pulls.listFiles({ owner, repo, pull_number, per_page: 100 });
+            const { data: checks } = await github.rest.checks.listForRef({ owner, repo, ref: pr.head.sha });
+            const diff = files.map(f => `FILE: ${f.filename}\nPATCH:\n${f.patch || '[binary]'}`).join('\n\n').slice(0, 120000);
+            const checkSummary = checks.check_runs.map(c => `${c.name}: ${c.conclusion || c.status}`).join('\n') || 'No checks reported.';
+            const prompt = `Review this PR as a senior engineer. Reply as JSON with decision (approve, changes_requested, or comment), Indonesian summary, and findings with priority, file, line, and Indonesian message. Approve only if checks pass, the description is adequate, and there are no critical/high bugs, security, data loss, or breaking-change risks.\nTITLE: ${pr.title}\nBODY: ${pr.body || '[empty]'}\nCHECKS: ${checkSummary}\nDIFF: ${diff}`;
+            const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.OPENAI_REVIEW_MODEL, input: prompt, text: { format: { type: 'json_object' } } }) });
+            if (!response.ok) throw new Error(`OpenAI request failed: ${response.status}`);
+            const review = JSON.parse((await response.json()).output_text);
+            const findings = (review.findings || []).map(f => `- **${f.priority}** - ${f.file}:${f.line}: ${f.message}`).join('\n') || '- Tidak ada temuan.';
+            await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: `## AI Review\n\n${review.summary}\n\n### Temuan\n\n${findings}\n\n> Maintainer tetap bertanggung jawab atas keputusan akhir.` });
+            if (review.decision === 'approve') await github.rest.pulls.createReview({ owner, repo, pull_number, event: 'APPROVE', body: 'AI review selesai dan tidak menemukan blocker.' });
+            if (review.decision === 'changes_requested') await github.rest.pulls.createReview({ owner, repo, pull_number, event: 'REQUEST_CHANGES', body: 'AI menemukan hal yang perlu diperbaiki. Lihat komentar review.' });
